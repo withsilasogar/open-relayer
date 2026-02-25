@@ -1,0 +1,24 @@
+# Binaries
+/api
+/worker
+/cli
+*.exe
+
+# Environment
+.env
+
+# IDE
+.idea/
+.vscode/
+*.swp
+*.swo
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Go
+vendor/
+
+# Docker
+docker-compose.override.yml

@@ -1,0 +1,1 @@
+DELETE FROM chains WHERE chain_id IN (1, 137, 8453, 42161, 56, 0, 11155111);
