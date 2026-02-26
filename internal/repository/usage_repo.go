@@ -2,10 +2,12 @@ package repository
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math/big"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/rev/relayer/internal/models"
 )
@@ -18,6 +20,9 @@ func NewUsageRepository(db *pgxpool.Pool) *UsageRepository {
 	return &UsageRepository{db: db}
 }
 
+// Create inserts a usage record for a transaction. The unique index on
+// transaction_id ensures that duplicate calls (e.g. confirmer re-processing
+// the same tx) are silently ignored, preventing double-billing.
 func (r *UsageRepository) Create(ctx context.Context, u *models.UsageRecord) error {
 	gasCostStr := "0"
 	if u.GasCostWei != nil {
@@ -27,12 +32,20 @@ func (r *UsageRepository) Create(ctx context.Context, u *models.UsageRecord) err
 	query := `
 		INSERT INTO usage_records (tenant_id, transaction_id, chain_id, quantity, gas_cost_wei, period_start, period_end)
 		VALUES ($1, $2, $3, $4, $5, $6, $7)
+		ON CONFLICT (transaction_id) DO NOTHING
 		RETURNING id, created_at`
 
-	return r.db.QueryRow(ctx, query,
+	err := r.db.QueryRow(ctx, query,
 		u.TenantID, u.TransactionID, u.ChainID, u.Quantity, gasCostStr,
 		u.PeriodStart, u.PeriodEnd,
 	).Scan(&u.ID, &u.CreatedAt)
+
+	// pgx returns ErrNoRows when ON CONFLICT DO NOTHING fires — that's
+	// expected and means the record already existed (no double-billing).
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil
+	}
+	return err
 }
 
 func (r *UsageRepository) GetUnreported(ctx context.Context, limit int) ([]models.UsageRecord, error) {

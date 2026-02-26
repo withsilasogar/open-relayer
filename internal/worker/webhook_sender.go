@@ -86,6 +86,7 @@ func (w *WebhookSender) deliverWebhooks(ctx context.Context) {
 		req.Header.Set("Content-Type", "application/json")
 		req.Header.Set("X-Webhook-Signature", signature)
 		req.Header.Set("X-Webhook-Event", d.EventType)
+		req.Header.Set("X-Idempotency-Key", d.ID.String())
 
 		resp, err := w.httpClient.Do(req)
 		if err != nil {

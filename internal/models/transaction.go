@@ -23,6 +23,7 @@ type Transaction struct {
 	TenantID         uuid.UUID  `json:"tenant_id"`
 	ChainID          uuid.UUID  `json:"chain_id"`
 	WalletID         *uuid.UUID `json:"wallet_id,omitempty"`
+	IdempotencyKey   *string    `json:"idempotency_key,omitempty"`
 	TargetAddress    string     `json:"target_address"`
 	CallData         []byte     `json:"call_data"`
 	SenderAddress    string     `json:"sender_address"`

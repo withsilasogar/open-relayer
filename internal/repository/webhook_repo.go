@@ -2,10 +2,12 @@ package repository
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/rev/relayer/internal/models"
 )
@@ -52,14 +54,25 @@ func (r *WebhookRepository) GetEndpointsByTenant(ctx context.Context, tenantID u
 	return endpoints, rows.Err()
 }
 
+// CreateDelivery inserts a webhook delivery record. The unique index on
+// (endpoint_id, transaction_id, event_type) ensures that duplicate calls
+// (e.g. EnqueueDelivery fired twice for the same event) are silently ignored.
 func (r *WebhookRepository) CreateDelivery(ctx context.Context, d *models.WebhookDelivery) error {
 	query := `
 		INSERT INTO webhook_deliveries (endpoint_id, transaction_id, event_type, payload, next_retry_at)
 		VALUES ($1, $2, $3, $4, $5)
+		ON CONFLICT (endpoint_id, transaction_id, event_type) DO NOTHING
 		RETURNING id, created_at`
 
-	return r.db.QueryRow(ctx, query, d.EndpointID, d.TransactionID, d.EventType, d.Payload, time.Now()).
+	err := r.db.QueryRow(ctx, query, d.EndpointID, d.TransactionID, d.EventType, d.Payload, time.Now()).
 		Scan(&d.ID, &d.CreatedAt)
+
+	// pgx returns ErrNoRows when ON CONFLICT DO NOTHING fires — the delivery
+	// already exists, which is the correct idempotent outcome.
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil
+	}
+	return err
 }
 
 func (r *WebhookRepository) GetPendingDeliveries(ctx context.Context, limit int) ([]models.WebhookDelivery, error) {

@@ -29,6 +29,12 @@ func (h *RelayHandler) SubmitRelay(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Accept idempotency key from header (preferred) or JSON body.
+	// Header takes precedence — this follows the Stripe convention.
+	if headerKey := r.Header.Get("Idempotency-Key"); headerKey != "" {
+		req.IdempotencyKey = headerKey
+	}
+
 	if req.ChainID == 0 {
 		writeError(w, http.StatusBadRequest, "chain_id is required")
 		return

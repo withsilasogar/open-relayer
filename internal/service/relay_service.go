@@ -4,13 +4,17 @@ import (
 	"context"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"math/big"
+	"regexp"
 	"strings"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 
 	"github.com/rev/relayer/internal/chain/evm"
 	"github.com/rev/relayer/internal/config"
@@ -18,6 +22,10 @@ import (
 	"github.com/rev/relayer/internal/queue"
 	"github.com/rev/relayer/internal/repository"
 )
+
+// idempotencyKeyRe restricts keys to safe printable ASCII: alphanumeric,
+// hyphens, and underscores. Max 64 chars enforced at DB column level.
+var idempotencyKeyRe = regexp.MustCompile(`^[a-zA-Z0-9_\-]{1,64}$`)
 
 type RelayService struct {
 	txRepo     *repository.TransactionRepository
@@ -47,23 +55,56 @@ func NewRelayService(
 }
 
 type RelayRequest struct {
-	ChainID       int64  `json:"chain_id"`
-	TargetAddress string `json:"target"`
-	CallData      string `json:"data"`      // hex-encoded function calldata
-	SenderAddress string `json:"sender"`    // original signer address
-	Signature     string `json:"signature"` // EIP-712 signature (EVM) or base58 sig (Solana)
-	Gas           int64  `json:"gas"`       // gas limit the user agreed to (part of ForwardRequest)
-	Nonce         int64  `json:"nonce"`     // sender's forwarder nonce (part of ForwardRequest)
+	ChainID        int64  `json:"chain_id"`
+	TargetAddress  string `json:"target"`
+	CallData       string `json:"data"`             // hex-encoded function calldata
+	SenderAddress  string `json:"sender"`           // original signer address
+	Signature      string `json:"signature"`        // EIP-712 signature (EVM) or base58 sig (Solana)
+	Gas            int64  `json:"gas"`              // gas limit the user agreed to (part of ForwardRequest)
+	Nonce          int64  `json:"nonce"`            // sender's forwarder nonce (part of ForwardRequest)
+	IdempotencyKey string `json:"idempotency_key"`  // optional: client-supplied key for safe retries
 }
 
 type RelayResponse struct {
-	ID     uuid.UUID `json:"id"`
-	Status string    `json:"status"`
-	Chain  string    `json:"chain"`
+	ID             uuid.UUID `json:"id"`
+	Status         string    `json:"status"`
+	Chain          string    `json:"chain"`
+	IdempotencyKey string    `json:"idempotency_key,omitempty"`
 }
 
 // SubmitRelay validates and queues a relay transaction.
+// If the request carries an idempotency key that was already used by this
+// tenant, the original transaction is returned without creating a duplicate.
 func (s *RelayService) SubmitRelay(ctx context.Context, tenantID uuid.UUID, req RelayRequest) (*RelayResponse, error) {
+	// --- Idempotency: validate key format and check for existing transaction ---
+	if req.IdempotencyKey != "" {
+		if !idempotencyKeyRe.MatchString(req.IdempotencyKey) {
+			return nil, fmt.Errorf("idempotency_key must be 1-64 alphanumeric, hyphen, or underscore characters")
+		}
+
+		existing, err := s.txRepo.GetByIdempotencyKey(ctx, tenantID, req.IdempotencyKey)
+		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+			return nil, fmt.Errorf("check idempotency key: %w", err)
+		}
+		if existing != nil {
+			s.logger.Info("idempotent replay: returning existing transaction",
+				"tx_id", existing.ID,
+				"tenant_id", tenantID,
+				"idempotency_key", req.IdempotencyKey,
+			)
+			chainName := ""
+			if c, err := s.chainRepo.GetByID(ctx, existing.ChainID); err == nil {
+				chainName = c.Name
+			}
+			return &RelayResponse{
+				ID:             existing.ID,
+				Status:         string(existing.Status),
+				Chain:          chainName,
+				IdempotencyKey: req.IdempotencyKey,
+			}, nil
+		}
+	}
+
 	// --- Security: check blocked senders ---
 	senderLower := strings.ToLower(req.SenderAddress)
 	if s.security.BlockedSenders[senderLower] {
@@ -121,10 +162,17 @@ func (s *RelayService) SubmitRelay(ctx context.Context, tenantID uuid.UUID, req 
 		fwdNonce = &n
 	}
 
+	// Set idempotency key (nil if not provided)
+	var idemKey *string
+	if req.IdempotencyKey != "" {
+		idemKey = &req.IdempotencyKey
+	}
+
 	// Create transaction record
 	tx := &models.Transaction{
 		TenantID:        tenantID,
 		ChainID:         chain.ID,
+		IdempotencyKey:  idemKey,
 		TargetAddress:   req.TargetAddress,
 		CallData:        callData,
 		SenderAddress:   req.SenderAddress,
@@ -134,6 +182,25 @@ func (s *RelayService) SubmitRelay(ctx context.Context, tenantID uuid.UUID, req 
 	}
 
 	if err := s.txRepo.Create(ctx, tx); err != nil {
+		// Handle TOCTOU race: if two concurrent requests with the same
+		// idempotency key both pass the lookup above, the unique index
+		// rejects the second insert. Treat that as an idempotent replay.
+		if req.IdempotencyKey != "" && isUniqueViolation(err) {
+			existing, lookupErr := s.txRepo.GetByIdempotencyKey(ctx, tenantID, req.IdempotencyKey)
+			if lookupErr != nil {
+				return nil, fmt.Errorf("create transaction: %w", err)
+			}
+			chainName := ""
+			if c, lookupErr := s.chainRepo.GetByID(ctx, existing.ChainID); lookupErr == nil {
+				chainName = c.Name
+			}
+			return &RelayResponse{
+				ID:             existing.ID,
+				Status:         string(existing.Status),
+				Chain:          chainName,
+				IdempotencyKey: req.IdempotencyKey,
+			}, nil
+		}
 		return nil, fmt.Errorf("create transaction: %w", err)
 	}
 
@@ -159,9 +226,10 @@ func (s *RelayService) SubmitRelay(ctx context.Context, tenantID uuid.UUID, req 
 	)
 
 	return &RelayResponse{
-		ID:     tx.ID,
-		Status: string(models.TxStatusQueued),
-		Chain:  chain.Name,
+		ID:             tx.ID,
+		Status:         string(models.TxStatusQueued),
+		Chain:          chain.Name,
+		IdempotencyKey: req.IdempotencyKey,
 	}, nil
 }
 
@@ -223,4 +291,14 @@ func hexDecode(data string) ([]byte, error) {
 		return nil, fmt.Errorf("hex decode: %w", err)
 	}
 	return b, nil
+}
+
+// isUniqueViolation checks whether an error is a PostgreSQL unique_violation
+// (SQLSTATE 23505). Used to catch TOCTOU races on idempotency key inserts.
+func isUniqueViolation(err error) bool {
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) {
+		return pgErr.Code == "23505"
+	}
+	return false
 }
