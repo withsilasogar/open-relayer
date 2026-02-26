@@ -6,6 +6,8 @@ import (
 	"log/slog"
 	"math/big"
 
+	"github.com/ethereum/go-ethereum"
+	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/ethclient"
 )
 
@@ -57,4 +59,19 @@ func (c *Client) GetBalance(ctx context.Context, address string) (*big.Int, erro
 		return nil, fmt.Errorf("get balance: %w", err)
 	}
 	return balance, nil
+}
+
+// CallContract executes a read-only eth_call against the given contract.
+// Used for dry-run simulation (e.g. forwarder.verify()) before broadcast.
+func (c *Client) CallContract(ctx context.Context, from, to common.Address, data []byte) ([]byte, error) {
+	msg := ethereum.CallMsg{
+		From: from,
+		To:   &to,
+		Data: data,
+	}
+	result, err := c.eth.CallContract(ctx, msg, nil)
+	if err != nil {
+		return nil, fmt.Errorf("call contract: %w", err)
+	}
+	return result, nil
 }

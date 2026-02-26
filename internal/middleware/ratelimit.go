@@ -4,18 +4,34 @@ import (
 	"fmt"
 	"net/http"
 	"strconv"
+	"sync"
 	"time"
 
 	"github.com/redis/go-redis/v9"
+	"github.com/rev/relayer/internal/config"
 )
 
-// RateLimiter implements per-tenant sliding window rate limiting using Redis.
+// RateLimiter implements per-tenant sliding window rate limiting using Redis,
+// with an in-memory fallback when Redis is unavailable.
 type RateLimiter struct {
-	redis *redis.Client
+	redis     *redis.Client
+	security  config.SecurityConfig
+	mu        sync.Mutex
+	fallback  map[string]*memoryBucket // tenant -> bucket
 }
 
-func NewRateLimiter(rdb *redis.Client) *RateLimiter {
-	return &RateLimiter{redis: rdb}
+// memoryBucket is a simple token-bucket used when Redis is down.
+type memoryBucket struct {
+	tokens    int64
+	lastReset time.Time
+}
+
+func NewRateLimiter(rdb *redis.Client, security config.SecurityConfig) *RateLimiter {
+	return &RateLimiter{
+		redis:    rdb,
+		security: security,
+		fallback: make(map[string]*memoryBucket),
+	}
 }
 
 func (rl *RateLimiter) Middleware(next http.Handler) http.Handler {
@@ -42,7 +58,13 @@ func (rl *RateLimiter) Middleware(next http.Handler) http.Handler {
 
 		_, err := pipe.Exec(r.Context())
 		if err != nil {
-			// On Redis failure, allow the request through
+			// Redis is down — use fail-closed or in-memory fallback
+			if rl.security.RateLimitFailClosed {
+				if !rl.checkMemoryFallback(tenant.ID.String(), int64(tenant.RateLimit)) {
+					http.Error(w, `{"error":"rate limit exceeded (degraded mode)"}`, http.StatusTooManyRequests)
+					return
+				}
+			}
 			next.ServeHTTP(w, r)
 			return
 		}
@@ -63,4 +85,24 @@ func (rl *RateLimiter) Middleware(next http.Handler) http.Handler {
 
 		next.ServeHTTP(w, r)
 	})
+}
+
+// checkMemoryFallback implements a simple per-second token bucket in memory.
+// Returns true if the request should be allowed.
+func (rl *RateLimiter) checkMemoryFallback(tenantID string, limit int64) bool {
+	rl.mu.Lock()
+	defer rl.mu.Unlock()
+
+	now := time.Now()
+	bucket, ok := rl.fallback[tenantID]
+	if !ok || now.Sub(bucket.lastReset) > time.Second {
+		rl.fallback[tenantID] = &memoryBucket{
+			tokens:    1,
+			lastReset: now,
+		}
+		return true
+	}
+
+	bucket.tokens++
+	return bucket.tokens <= limit
 }

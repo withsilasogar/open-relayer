@@ -68,7 +68,7 @@ func main() {
 	// Initialize services
 	q := queue.NewQueue(rdb)
 
-	relayService := service.NewRelayService(txRepo, chainRepo, walletRepo, q, logger)
+	relayService := service.NewRelayService(txRepo, chainRepo, walletRepo, q, cfg.Security, logger)
 	txService := service.NewTransactionService(txRepo)
 	billingService := service.NewBillingService(tenantRepo, usageRepo, cfg.StripeSecretKey, cfg.StripePriceID, logger)
 	webhookService := service.NewWebhookService(webhookRepo, logger)
@@ -83,7 +83,8 @@ func main() {
 
 	// Initialize middleware
 	auth := middleware.NewAuth(apiKeyRepo, tenantRepo, rdb, logger)
-	rateLimiter := middleware.NewRateLimiter(rdb)
+	rateLimiter := middleware.NewRateLimiter(rdb, cfg.Security)
+	senderRateLimiter := middleware.NewSenderRateLimiter(rdb, cfg.Security)
 
 	// Build router
 	r := chi.NewRouter()
@@ -92,6 +93,7 @@ func main() {
 	r.Use(chimiddleware.RequestID)
 	r.Use(middleware.Recovery(logger))
 	r.Use(middleware.Logging(logger))
+	r.Use(middleware.BodyLimit(cfg.Security.MaxRequestBodyBytes))
 
 	// Public routes (no auth)
 	r.Get("/v1/health", healthHandler.Health)
@@ -101,6 +103,7 @@ func main() {
 	r.Group(func(r chi.Router) {
 		r.Use(auth.Middleware)
 		r.Use(rateLimiter.Middleware)
+		r.Use(senderRateLimiter.Middleware)
 
 		r.Post("/v1/relay", relayHandler.SubmitRelay)
 		r.Get("/v1/transactions/{id}", txHandler.GetTransaction)

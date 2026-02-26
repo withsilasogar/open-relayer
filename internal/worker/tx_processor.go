@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"strings"
 
 	"github.com/google/uuid"
 	chainpkg "github.com/rev/relayer/internal/chain"
@@ -107,7 +108,17 @@ func (p *TxProcessor) Process(ctx context.Context, txID uuid.UUID) error {
 	if err != nil {
 		_ = p.txRepo.IncrementAttempts(ctx, txID)
 
-		// Requeue if under max attempts
+		// --- Security: distinguish permanent failures from transient ones ---
+		// Reverts, simulation failures, and signature errors should NOT be retried
+		// because they will fail again and waste gas on each attempt.
+		if isPermanentError(err) {
+			_ = p.txRepo.UpdateStatusFailed(ctx, txID, err.Error())
+			p.logger.Warn("transaction permanently failed (not retryable)",
+				"tx_id", txID, "error", err)
+			return fmt.Errorf("submit transaction (permanent): %w", err)
+		}
+
+		// Transient error: requeue if under max attempts
 		if tx.Attempts+1 < tx.MaxAttempts {
 			payload, _ := json.Marshal(map[string]string{"transaction_id": txID.String()})
 			_ = p.queue.Enqueue(ctx, queue.QueueName(chain.Name), payload)
@@ -139,4 +150,34 @@ func (p *TxProcessor) Process(ctx context.Context, txID uuid.UUID) error {
 	)
 
 	return nil
+}
+
+// isPermanentError returns true if the error indicates a condition that
+// will not resolve on retry (reverts, bad signatures, simulation failures).
+// Transient errors (network timeouts, nonce too low) return false.
+func isPermanentError(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+
+	permanentPatterns := []string{
+		"execution reverted",
+		"pre-submission simulation failed",
+		"forwarder.verify() returned false",
+		"forwarder.verify() reverted",
+		"signature",
+		"invalid opcode",
+		"out of gas",         // user-specified gas too low — won't change on retry
+		"exceeds maximum",    // gas ceiling rejection
+		"calldata size",      // calldata too large
+		"sender address is blocked",
+	}
+
+	for _, pattern := range permanentPatterns {
+		if strings.Contains(msg, pattern) {
+			return true
+		}
+	}
+	return false
 }

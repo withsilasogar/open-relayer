@@ -13,6 +13,7 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/rev/relayer/internal/chain/evm"
+	"github.com/rev/relayer/internal/config"
 	"github.com/rev/relayer/internal/models"
 	"github.com/rev/relayer/internal/queue"
 	"github.com/rev/relayer/internal/repository"
@@ -23,6 +24,7 @@ type RelayService struct {
 	chainRepo  *repository.ChainRepository
 	walletRepo *repository.WalletRepository
 	queue      *queue.Queue
+	security   config.SecurityConfig
 	logger     *slog.Logger
 }
 
@@ -31,6 +33,7 @@ func NewRelayService(
 	chainRepo *repository.ChainRepository,
 	walletRepo *repository.WalletRepository,
 	q *queue.Queue,
+	security config.SecurityConfig,
 	logger *slog.Logger,
 ) *RelayService {
 	return &RelayService{
@@ -38,6 +41,7 @@ func NewRelayService(
 		chainRepo:  chainRepo,
 		walletRepo: walletRepo,
 		queue:      q,
+		security:   security,
 		logger:     logger,
 	}
 }
@@ -60,6 +64,17 @@ type RelayResponse struct {
 
 // SubmitRelay validates and queues a relay transaction.
 func (s *RelayService) SubmitRelay(ctx context.Context, tenantID uuid.UUID, req RelayRequest) (*RelayResponse, error) {
+	// --- Security: check blocked senders ---
+	senderLower := strings.ToLower(req.SenderAddress)
+	if s.security.BlockedSenders[senderLower] {
+		return nil, fmt.Errorf("sender address is blocked")
+	}
+
+	// --- Security: enforce gas ceiling ---
+	if req.Gas > 0 && uint64(req.Gas) > s.security.MaxGasLimit {
+		return nil, fmt.Errorf("gas limit %d exceeds maximum allowed %d", req.Gas, s.security.MaxGasLimit)
+	}
+
 	// Validate chain
 	chain, err := s.chainRepo.GetByChainID(ctx, req.ChainID)
 	if err != nil {
@@ -79,6 +94,11 @@ func (s *RelayService) SubmitRelay(ctx context.Context, tenantID uuid.UUID, req 
 	callData, err := hexDecode(req.CallData)
 	if err != nil {
 		return nil, fmt.Errorf("invalid call data: %w", err)
+	}
+
+	// --- Security: enforce calldata size limit ---
+	if len(callData) > s.security.MaxCalldataBytes {
+		return nil, fmt.Errorf("calldata size %d bytes exceeds maximum allowed %d bytes", len(callData), s.security.MaxCalldataBytes)
 	}
 
 	// Decode signature

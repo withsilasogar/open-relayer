@@ -15,12 +15,30 @@ import (
 )
 
 type Relayer struct {
-	client       *Client
-	nonceManager *NonceManager
-	logger       *slog.Logger
+	client               *Client
+	nonceManager         *NonceManager
+	logger               *slog.Logger
+	simulateBeforeSubmit bool
+	maxGasLimit          uint64
+	speedUpMaxMultiplier int64
+}
+
+// RelayerConfig holds security-related settings for the relayer.
+type RelayerConfig struct {
+	SimulateBeforeSubmit bool
+	MaxGasLimit          uint64
+	SpeedUpMaxMultiplier int64
 }
 
 func NewRelayer(ctx context.Context, rpcURL string, rdb *redis.Client, logger *slog.Logger) (*Relayer, error) {
+	return NewRelayerWithConfig(ctx, rpcURL, rdb, logger, RelayerConfig{
+		SimulateBeforeSubmit: true,
+		MaxGasLimit:          10_000_000,
+		SpeedUpMaxMultiplier: 3,
+	})
+}
+
+func NewRelayerWithConfig(ctx context.Context, rpcURL string, rdb *redis.Client, logger *slog.Logger, cfg RelayerConfig) (*Relayer, error) {
 	client, err := NewClient(ctx, rpcURL, logger)
 	if err != nil {
 		return nil, err
@@ -29,14 +47,22 @@ func NewRelayer(ctx context.Context, rpcURL string, rdb *redis.Client, logger *s
 	nm := NewNonceManager(client, rdb, logger)
 
 	return &Relayer{
-		client:       client,
-		nonceManager: nm,
-		logger:       logger,
+		client:               client,
+		nonceManager:         nm,
+		logger:               logger,
+		simulateBeforeSubmit: cfg.SimulateBeforeSubmit,
+		maxGasLimit:          cfg.MaxGasLimit,
+		speedUpMaxMultiplier: cfg.SpeedUpMaxMultiplier,
 	}, nil
 }
 
 func (r *Relayer) ChainType() string {
 	return "evm"
+}
+
+// NonceManager returns the underlying nonce manager, useful for nonce reset operations.
+func (r *Relayer) NonceManager() *NonceManager {
+	return r.nonceManager
 }
 
 func (r *Relayer) Close() {
@@ -83,18 +109,13 @@ func (r *Relayer) SubmitTransaction(ctx context.Context, req chain.SubmitRequest
 
 	walletAddress := ethcrypto.PubkeyToAddress(privateKey.PublicKey)
 
-	// Acquire nonce
-	nonce, err := r.nonceManager.AcquireNonce(ctx, walletAddress.Hex())
-	if err != nil {
-		return nil, fmt.Errorf("acquire nonce: %w", err)
-	}
-
 	// Determine the call target and data
 	to := parseAddress(req.TargetAddress)
 	callData := req.CallData
+	var fwdReq *ForwardRequest
 	if req.ForwarderAddress != "" && len(req.Signature) > 0 {
 		to = parseAddress(req.ForwarderAddress)
-		fwdReq := ForwardRequest{
+		fr := ForwardRequest{
 			From:  parseAddress(req.SenderAddress),
 			To:    parseAddress(req.TargetAddress),
 			Value: big.NewInt(0),
@@ -102,11 +123,25 @@ func (r *Relayer) SubmitTransaction(ctx context.Context, req chain.SubmitRequest
 			Nonce: big.NewInt(int64(req.ForwarderNonce)),
 			Data:  req.CallData,
 		}
-		encoded, err := EncodeForwarderExecute(fwdReq, req.Signature)
+		fwdReq = &fr
+		encoded, err := EncodeForwarderExecute(fr, req.Signature)
 		if err != nil {
 			return nil, fmt.Errorf("encode forwarder execute: %w", err)
 		}
 		callData = encoded
+	}
+
+	// --- Security: simulate forwarder.verify() before spending a nonce ---
+	if r.simulateBeforeSubmit && fwdReq != nil {
+		if err := r.simulateVerify(ctx, walletAddress, to, *fwdReq, req.Signature); err != nil {
+			return nil, fmt.Errorf("pre-submission simulation failed: %w", err)
+		}
+	}
+
+	// Acquire nonce (after simulation passes, so we don't waste nonces)
+	nonce, err := r.nonceManager.AcquireNonce(ctx, walletAddress.Hex())
+	if err != nil {
+		return nil, fmt.Errorf("acquire nonce: %w", err)
 	}
 
 	// Estimate gas if not provided
@@ -116,6 +151,11 @@ func (r *Relayer) SubmitTransaction(ctx context.Context, req chain.SubmitRequest
 		if err != nil {
 			return nil, fmt.Errorf("estimate gas: %w", err)
 		}
+	}
+
+	// --- Security: enforce gas ceiling ---
+	if r.maxGasLimit > 0 && gasLimit > r.maxGasLimit {
+		return nil, fmt.Errorf("estimated gas %d exceeds maximum allowed %d", gasLimit, r.maxGasLimit)
 	}
 
 	// Get gas price
@@ -141,7 +181,6 @@ func (r *Relayer) SubmitTransaction(ctx context.Context, req chain.SubmitRequest
 
 	// Submit
 	if err := r.client.eth.SendTransaction(ctx, signedTx); err != nil {
-		// On nonce error, reset and retry once
 		r.logger.Error("send transaction failed", "error", err, "nonce", nonce)
 		return nil, fmt.Errorf("send transaction: %w", err)
 	}
@@ -159,6 +198,37 @@ func (r *Relayer) SubmitTransaction(ctx context.Context, req chain.SubmitRequest
 		GasPrice: gasPrice,
 		GasLimit: gasLimit,
 	}, nil
+}
+
+// simulateVerify calls forwarder.verify(req, sig) via eth_call to check
+// whether the meta-transaction will be accepted by the on-chain forwarder
+// before we spend gas broadcasting it.
+func (r *Relayer) simulateVerify(ctx context.Context, from, forwarder common.Address, req ForwardRequest, signature []byte) error {
+	verifyData, err := EncodeForwarderVerify(req, signature)
+	if err != nil {
+		return fmt.Errorf("encode verify call: %w", err)
+	}
+
+	result, err := r.client.CallContract(ctx, from, forwarder, verifyData)
+	if err != nil {
+		return fmt.Errorf("forwarder.verify() reverted: %w", err)
+	}
+
+	// verify() returns a single bool. The ABI-encoded true is 32 bytes with
+	// the last byte == 1. If it returns false, the forwarder will reject.
+	if len(result) < 32 {
+		return fmt.Errorf("unexpected verify result length: %d", len(result))
+	}
+	if result[31] != 1 {
+		return fmt.Errorf("forwarder.verify() returned false: signature or nonce invalid on-chain")
+	}
+
+	r.logger.Debug("forwarder.verify() simulation passed",
+		"from", req.From.Hex(),
+		"to", req.To.Hex(),
+		"nonce", req.Nonce.String(),
+	)
+	return nil
 }
 
 func (r *Relayer) GetTransactionStatus(ctx context.Context, txHash string) (*chain.TxStatusResult, error) {
@@ -205,7 +275,9 @@ func parseAddress(addr string) common.Address {
 }
 
 // SubmitSpeedUp resubmits a transaction with a higher gas price (same nonce).
-func (r *Relayer) SubmitSpeedUp(ctx context.Context, walletKey []byte, nonce uint64, target common.Address, callData []byte, oldGasPrice *big.Int, gasLimit uint64) (*chain.SubmitResult, error) {
+// originalGasPrice is the gas price of the very first submission (not the last bump).
+// This is used to enforce the cumulative speed-up ceiling.
+func (r *Relayer) SubmitSpeedUp(ctx context.Context, walletKey []byte, nonce uint64, target common.Address, callData []byte, oldGasPrice *big.Int, originalGasPrice *big.Int, gasLimit uint64) (*chain.SubmitResult, error) {
 	privateKey, err := ethcrypto.ToECDSA(walletKey)
 	if err != nil {
 		return nil, fmt.Errorf("parse private key: %w", err)
@@ -214,6 +286,20 @@ func (r *Relayer) SubmitSpeedUp(ctx context.Context, walletKey []byte, nonce uin
 	// Bump gas price by 20%
 	newGasPrice := new(big.Int).Mul(oldGasPrice, big.NewInt(120))
 	newGasPrice.Div(newGasPrice, big.NewInt(100))
+
+	// --- Security: cap cumulative gas price escalation ---
+	// Prevent unbounded gas spend by capping at multiplier * original price.
+	if r.speedUpMaxMultiplier > 0 && originalGasPrice != nil && originalGasPrice.Sign() > 0 {
+		ceiling := new(big.Int).Mul(originalGasPrice, big.NewInt(r.speedUpMaxMultiplier))
+		if newGasPrice.Cmp(ceiling) > 0 {
+			r.logger.Warn("speed-up gas price capped at ceiling",
+				"requested", newGasPrice.String(),
+				"ceiling", ceiling.String(),
+				"multiplier", r.speedUpMaxMultiplier,
+			)
+			newGasPrice = ceiling
+		}
+	}
 
 	tx := types.NewTx(&types.LegacyTx{
 		Nonce:    nonce,

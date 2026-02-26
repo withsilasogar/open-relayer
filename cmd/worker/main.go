@@ -78,6 +78,7 @@ func main() {
 	}
 
 	chainClients := make(map[uuid.UUID]chain.ChainClient)
+	nonceResetters := make(map[uuid.UUID]worker.NonceResetter)
 	var queueNames []string
 
 	for _, c := range chains {
@@ -89,12 +90,18 @@ func main() {
 		var client chain.ChainClient
 		switch c.ChainType {
 		case models.ChainTypeEVM:
-			evmRelayer, err := evm.NewRelayer(ctx, c.RPCURL, rdb, logger.With("chain", c.Name))
+			evmRelayer, err := evm.NewRelayerWithConfig(ctx, c.RPCURL, rdb, logger.With("chain", c.Name), evm.RelayerConfig{
+				SimulateBeforeSubmit: cfg.Security.SimulateBeforeSubmit,
+				MaxGasLimit:          cfg.Security.MaxGasLimit,
+				SpeedUpMaxMultiplier: cfg.Security.SpeedUpMaxMultiplier,
+			})
 			if err != nil {
 				logger.Error("failed to create EVM relayer", "chain", c.Name, "error", err)
 				continue
 			}
 			client = evmRelayer
+			// Register the nonce manager as a resetter for this chain
+			nonceResetters[c.ID] = evmRelayer.NonceManager()
 		case models.ChainTypeSolana:
 			client = solanachain.NewRelayer(c.RPCURL, logger.With("chain", c.Name))
 		default:
@@ -109,8 +116,8 @@ func main() {
 
 	// Initialize workers
 	txProcessor := worker.NewTxProcessor(txRepo, walletRepo, chainRepo, walletSvc, chainClients, q, logger)
-	txConfirmer := worker.NewTxConfirmer(txRepo, usageRepo, chainRepo, webhookService, chainClients, logger)
-	txReaper := worker.NewTxReaper(txRepo, chainRepo, q, chainClients, logger)
+	txConfirmer := worker.NewTxConfirmer(txRepo, usageRepo, chainRepo, webhookService, chainClients, cfg.Security, logger)
+	txReaper := worker.NewTxReaper(txRepo, chainRepo, walletRepo, q, chainClients, nonceResetters, logger)
 	usageReporter := worker.NewUsageReporter(billingService, logger)
 	balanceMonitor := worker.NewBalanceMonitor(walletRepo, chainClients, logger)
 	webhookSender := worker.NewWebhookSender(webhookRepo, logger)
